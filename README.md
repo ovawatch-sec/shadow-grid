@@ -410,6 +410,66 @@ environment. The same file is also read when the API is started directly
 (`cd backend && python3 -m uvicorn main:app`); under Docker, keep using
 Settings or `docker-compose.yml`.
 
+### Running under bug-bounty rules: proxy, scope allowlist, rate cap
+
+Bug-bounty programmes usually require four things that a default scan does not
+do: all target traffic goes through an intercepting proxy (Caido, Burp, ZAP) so
+there is a request history to use as evidence; every request carries a research
+header; only listed hosts are touched; and the request rate stays under a cap.
+Each one is a flag or environment variable:
+
+```bash
+python3 recon.py -d example.com \
+  --tools subfinder,dnsx,httpx,katana,whatweb,nuclei \
+  --proxy http://127.0.0.1:8080 --require-proxy \
+  --header 'X-HackerOne-Research: yourname' \
+  --scope app.example.com --scope '*.api.example.com' \
+  --oos internal.api.example.com
+SHADOWGRID_MAX_RPS=2 python3 recon.py ...   # rate cap (environment only)
+```
+
+| Flag | Environment | Effect |
+|---|---|---|
+| `--proxy URL` | `SHADOWGRID_PROXY` | Every tool that talks to a target gets its own proxy flag, and the built-in HTTP checks use the proxy too. Third-party lookups (crt.sh, archives, Shodan) are not proxied. Falls back to `HTTPS_PROXY`/`HTTP_PROXY`. |
+| `--require-proxy` | `SHADOWGRID_REQUIRE_PROXY=1` | Fail closed: tools that cannot go through an HTTP proxy (`naabu` and `tlsx` open raw TCP/TLS, `subzy` has no proxy flag) are skipped with a reason instead of contacting the target directly. |
+| `--header 'Name: value'` (repeatable), `--user-agent` | `SHADOWGRID_HEADERS` (one per line), `SHADOWGRID_UA` | The same request identity the web UI sets. Credential-bearing headers still go only to `--credential-host` hosts. |
+| `--scope PATTERN` (repeatable) | `SHADOWGRID_SCOPE` (space-separated) | In-scope **allowlist**, described below. |
+| — | `SHADOWGRID_MAX_RPS` | Request-rate cap, fractions allowed (`0.2`). Described below. |
+
+**Scope allowlist.** ShadowGrid's normal scope is a denylist: everything under
+the seed domain is a target unless `--oos` excludes it. Programmes work the
+other way round, and subdomain enumeration always turns up hosts nobody
+authorised. With `--scope`, only matching hosts receive active traffic:
+
+- `app.example.com` matches that host only; `*.example.com` matches
+  `example.com` and every subdomain at any depth.
+- An exact `--scope` entry beats an `--oos` wildcard, so
+  `--scope app.example.com --oos '*.example.com'` scans that one host. Apart
+  from that, an `--oos` match excludes the host.
+- Hosts outside the allowlist are dropped from every hand-off file before the
+  HTTP tools run, and the URL validator never probes archive URLs for them.
+- The built-in HTTP client refuses out-of-scope hosts, including redirect
+  targets. httpx and nuclei follow same-host redirects only (nuclei refuses an
+  off-host redirect even for templates that set `redirects: true`), whatweb
+  follows none, and katana's crawl scope is generated from the allowlist.
+- `vhost` runs only when `*.<domain>` is in scope, because it sends arbitrary
+  subdomain names. `origin_exposure` reaches an origin IP only when the
+  allowlist lists that IP.
+
+Passive enumeration (crt.sh, subfinder, archives) is unaffected, because it
+queries third parties rather than the target.
+
+**Rate cap.** With `SHADOWGRID_MAX_RPS` set, tools run one at a time, with a
+gap between them, and each one is held to the cap: nuclei, pd-httpx and katana
+through `-rate-limit` (or `-rate-limit-minute` below 1 rps), ffuf through
+`-rate` or a delay, whatweb through `--wait`, wpscan through `--throttle`, and
+the built-in HTTP checks through a shared pacer. ffuf's `-ac` auto-calibration
+is turned off under a cap, because it sends an unthrottled burst. `wafw00f` and
+`gowitness` cannot be throttled, so they are skipped.
+
+`--list-tools` and the run summary show the skip reason for any tool these
+settings exclude. With none of them set, a scan behaves as before.
+
 ---
 
 ## Docker Commands
@@ -493,7 +553,7 @@ shadow-grid/
 ```bash
 # Backend — unit tests (no network / recon binaries required)
 cd backend
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt   # pytest + pytest-asyncio
 python -m pytest tests/ -q
 
 # Frontend — type-check + production build
@@ -502,13 +562,16 @@ npm ci
 npx ng build
 ```
 
-The backend test suite (156 tests) covers the pure logic behind the assessment
+The backend test suite (230 tests) covers the pure logic behind the assessment
 lifecycle: URL liveness validation, wpscan target selection (including the
 alive-URL signal), scan/result deletion, and the project update/clear endpoints,
 plus the AppSec pipeline — credential-header scoping, endpoint/parameter
 extraction, OpenAPI and GraphQL parsing, active-tool gating, secret detection
-and entropy scoring, inventory endpoint modelling, and the Burp/Caido exports.
-Everything runs offline: no network, no recon binaries, no API keys.
+and entropy scoring, inventory endpoint modelling, and the Burp/Caido exports —
+and the bug-bounty controls: proxy routing, the scope allowlist (including
+redirects and crawler scope), and the rate cap. Everything runs offline: no
+network, no recon binaries, no API keys (a few tests start a local HTTP server
+on 127.0.0.1).
 
 ---
 
