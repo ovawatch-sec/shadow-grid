@@ -56,7 +56,7 @@ class NucleiTool(BaseTool):
             "-exclude-tags", "cve",
             "-severity", "low,medium,high,critical",
             "-jsonl", "-o", str(outfile), "-silent",
-        ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file)))
+        ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file))) + self._proxy_args("-proxy") + self._scope_redirect_args() + self._pd_rate_args()
         result = await self._exec(command, timeout=3600)
 
         # Older nuclei used -json instead of -jsonl.
@@ -66,7 +66,7 @@ class NucleiTool(BaseTool):
                 "-exclude-tags", "cve",
                 "-severity", "low,medium,high,critical",
                 "-json", "-o", str(outfile), "-silent",
-            ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file)))
+            ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file))) + self._proxy_args("-proxy") + self._scope_redirect_args() + self._pd_rate_args()
             result = await self._exec(command, timeout=3600)
         return result
 

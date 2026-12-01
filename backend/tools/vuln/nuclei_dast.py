@@ -38,19 +38,22 @@ class NucleiDastTool(BaseTool):
     async def run(self, domain: str, out_dir: Path, data_dir: Path,
                   wordlist: str | None, extra: dict) -> RunResult:
         params_file = out_dir / "params.txt"
-        targets = self._read_lines(params_file)
+        # params.txt is mined from archive URLs, which span every subdomain ever seen.
+        targets = self._scoped(self._read_lines(params_file))
         if not targets:
             return RunResult(
                 "", "No parameterised URLs — run param_miner first (nothing to fuzz)", 0, 0,
             )
 
+        scoped_file = out_dir / "params_scoped.txt"
+        scoped_file.write_text("\n".join(targets) + "\n")
         outfile = out_dir / "nuclei_dast.jsonl"
         command = [
-            "nuclei", "-list", str(params_file), "-dast",
+            "nuclei", "-list", str(scoped_file), "-dast",
             "-severity", "low,medium,high,critical",
-            "-rate-limit", REQUESTS_PER_SECOND, "-c", CONCURRENCY,
+            *self._pd_rate_args(int(REQUESTS_PER_SECOND)), "-c", CONCURRENCY,
             "-timeout", "10", "-jsonl", "-o", str(outfile), "-silent",
-        ] + self._header_args(hosts=self._hosts_in(targets))
+        ] + self._header_args(hosts=self._hosts_in(targets)) + self._proxy_args("-proxy") + self._scope_redirect_args()
         result = await self._exec(command, timeout=3600)
 
         stderr = (result.stderr or "").lower()

@@ -37,15 +37,22 @@ class SubdomainTakeoverTool(BaseTool):
             or self._read_lines(out_dir / "alive_subdomains.txt")
             or [domain]
         )
+        candidates = self._scoped(candidates)
+        if not candidates:
+            return RunResult("", "No in-scope takeover candidates", 0, 0)
         targets_file = out_dir / "takeover_targets.txt"
         targets_file.write_text("\n".join(candidates) + "\n")
 
         nuclei_out = out_dir / "takeover_nuclei.jsonl"
+        # Takeover candidates are by definition hosts someone else may control, so
+        # credential headers are never sent (no hosts= ⇒ broadcast-safe only); the research header and
+        # UA still go out, and through the proxy when one is configured.
+        takeover_args = self._header_args() + self._proxy_args("-proxy") + self._scope_redirect_args() + self._pd_rate_args()
         result = await self._exec([
             "nuclei", "-list", str(targets_file),
             "-tags", "takeover",
             "-jsonl", "-o", str(nuclei_out), "-silent",
-        ], timeout=1800)
+        ] + takeover_args, timeout=1800)
 
         # Older nuclei used -json instead of -jsonl.
         if result.returncode != 0 and "unknown flag" in (result.stderr or "").lower():
@@ -53,10 +60,12 @@ class SubdomainTakeoverTool(BaseTool):
                 "nuclei", "-list", str(targets_file),
                 "-tags", "takeover",
                 "-json", "-o", str(nuclei_out), "-silent",
-            ], timeout=1800)
+            ] + takeover_args, timeout=1800)
 
         # Optional second opinion from subzy when it is installed.
-        if shutil.which("subzy"):
+        # subzy cannot take a proxy, custom headers or a rate cap, so it only runs
+        # when none of those are configured (it would otherwise bypass them).
+        if shutil.which("subzy") and not self.proxy_url() and not self.max_rps():
             subzy_out = out_dir / "subzy.json"
             await self._exec([
                 "subzy", "run", "--targets", str(targets_file),

@@ -45,10 +45,10 @@ class FfufTool(BaseTool):
                 # Backup and config copies of a known path are the highest-value
                 # content-discovery hits, so each word is also tried with them.
                 "-e", ",".join(EXTENSIONS),
-                "-of", "json", "-o", str(output), "-ac", "-mc", "all",
-                "-fc", "404", "-rate", "25", "-t", "10", "-timeout", "8",
+                "-of", "json", "-o", str(output), *self._ffuf_calibration_args(), "-mc", "all",
+                "-fc", "404", *self._ffuf_rate_args(25), "-timeout", "8",
                 "-maxtime", "180", "-noninteractive", "-s",
-            ] + self._header_args(hosts=[self._host_of(base)])
+            ] + self._header_args(hosts=[self._host_of(base)]) + self._proxy_args("-x")
             result = await self._exec(command, timeout=150)
             if output.is_file():
                 try:

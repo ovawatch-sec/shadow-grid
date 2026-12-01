@@ -13,6 +13,7 @@ class TlsxTool(BaseTool):
     """Collect TLS versions, certificate subjects, issuers, and SAN names."""
 
     name = "tlsx"
+    proxyable = False  # raw TCP/TLS to the target; no HTTP proxy possible
     category = ToolCategory.TECH
     description = "TLS and certificate inventory including SAN relationships"
     parallel_group = "http"

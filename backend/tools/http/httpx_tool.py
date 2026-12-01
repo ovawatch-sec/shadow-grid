@@ -32,9 +32,11 @@ class HttpxTool(BaseTool):
         outfile = out_dir / "httpx.jsonl"
         command = [
             "pd-httpx", "-silent", "-list", str(alive_file),
-            "-title", "-status-code", "-follow-redirects",
+            "-title", "-status-code",
+            # Under a scope allowlist an off-host redirect must not be followed.
+            "-follow-host-redirects" if self.scope_restricted() else "-follow-redirects",
             "-tech-detect", "-json", "-o", str(outfile),
-        ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file)))
+        ] + self._header_args(hosts=self._hosts_in(self._read_lines(alive_file))) + self._proxy_args("-http-proxy") + self._pd_rate_args()
         return await self._exec(command, timeout=900)
 
     def parse(self, result: RunResult, domain: str) -> list[dict[str, Any]]:

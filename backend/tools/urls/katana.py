@@ -15,11 +15,15 @@ class KatanaTool(BaseTool):
         urls_file = out_dir / "alive_urls.txt"
         if not urls_file.exists():
             return RunResult("", "No alive_urls.txt", 1, 0)
+        if not self._read_lines(urls_file):
+            # Nothing to crawl; don't spawn katana (and its URL re-validation) for it.
+            return RunResult("", "alive_urls.txt is empty — nothing to crawl", 0, 0)
         outfile = out_dir / "katana.txt"
         command = [
             "katana", "-list", str(urls_file),
             "-jsl", "-jc", "-d", "3", "-silent", "-o", str(outfile),
-        ] + self._header_args(hosts=self._hosts_in(self._read_lines(urls_file)))
+            *self._crawl_scope_args(),
+        ] + self._header_args(hosts=self._hosts_in(self._read_lines(urls_file))) + self._proxy_args("-proxy") + self._pd_rate_args()
         result = await self._exec(command, timeout=900)
         raw = self._read_lines(outfile) or [l for l in result.stdout.splitlines() if l.strip().startswith("http")]
         # Re-probe crawled URLs so any that went dead mid/after crawl are removed.

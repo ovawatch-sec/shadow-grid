@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -24,9 +25,11 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
+import aiohttp
 import process_registry
 from models import ToolCategory, ToolResult
 from request_config import headers_for_host, host_allows_credentials
+from scope_allowlist import crawl_scope_regexes, host_in_scope, scope_allowlist
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +38,11 @@ ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # HTTP statuses that mean the resource is gone. A URL that resolves but returns
 # one of these is treated as "no longer valid" during URL validation.
 URL_GONE_STATUS = {404, 410}
+
+
+class OutOfScopeError(aiohttp.ClientError):
+    """Raised before a request to a host outside SHADOWGRID_SCOPE is sent. Subclasses
+    aiohttp.ClientError so the tools' existing error handling skips the URL."""
 
 
 def clean_tool_output(value: str) -> str:
@@ -64,6 +72,14 @@ class BaseTool(ABC):
     # Active-testing tools are never included in an "all tools" selection: they
     # send payloads and must be chosen deliberately for an authorised target.
     opt_in: bool = False
+    # False for tools that open raw TCP/TLS/DNS connections to the target (port
+    # scanners, TLS grabbers). They cannot be routed through an HTTP proxy, so
+    # they are refused when SHADOWGRID_REQUIRE_PROXY is set.
+    proxyable: bool = True
+    # False for tools that cannot be throttled (no rate/delay flag, or a browser
+    # that loads arbitrary sub-resources). They are refused when
+    # SHADOWGRID_MAX_RPS is set rather than allowed to exceed it.
+    rate_limitable: bool = True
 
     def __init__(self, output_dir: Path, data_dir: Path):
         self.output_dir = output_dir
@@ -73,6 +89,13 @@ class BaseTool(ABC):
     def availability_error(self) -> str | None:
         """Return None when runnable, otherwise a human-readable skip reason."""
         binary = self.binary_name if self.binary_name != "" else self.name
+        if self.proxy_required() and not self.proxyable:
+            return ("Cannot be routed through an HTTP proxy, and SHADOWGRID_REQUIRE_PROXY is set "
+                    "(it would contact the target directly)")
+        if self.max_rps() and not self.rate_limitable:
+            return "Cannot be throttled, and SHADOWGRID_MAX_RPS is set (it would exceed the request-rate cap)"
+        if self.proxy_required() and not self.proxy_url():
+            return "SHADOWGRID_REQUIRE_PROXY is set but no proxy is configured (SHADOWGRID_PROXY)"
         if binary is None:
             return None
         if shutil.which(binary) is None:
@@ -96,11 +119,12 @@ class BaseTool(ABC):
         Top-level execute: calls run(), then parse(), then wraps in ToolResult.
         Handles timing, error capture, and OOS filtering automatically.
         """
-        if not self.is_available():
+        unavailable = self.availability_error()
+        if unavailable:
             return ToolResult(
                 scan_id=scan_id, project_id=project_id,
                 tool=self.name, category=self.category, domain=domain,
-                error=f"Tool not found in PATH: {self.name}",
+                error=unavailable,
             )
 
         # Expose the scan id to the subprocess helpers so spawned tool processes
@@ -112,9 +136,15 @@ class BaseTool(ABC):
         self._credential_headers = dict((extra or {}).get("credential_headers") or {})
         self._credential_hosts = list((extra or {}).get("credential_hosts") or [])
         self._credentials_withheld = False
+        self._oos = list(oos or [])
 
         domain_out = self.output_dir / domain
         domain_out.mkdir(parents=True, exist_ok=True)
+
+        # Under a rate cap tools run back to back; without a gap the previous tool's
+        # last request and this tool's first can land closer than the cap allows.
+        if self.max_rps():
+            await asyncio.sleep(self._min_interval())
 
         t0 = time.monotonic()
         try:
@@ -252,6 +282,175 @@ class BaseTool(ABC):
             "scan's credential_hosts allowlist"
         )
 
+    # ── upstream intercepting-proxy support ─────────────────────────────────
+    # Some programmes require every request to a target to traverse an intercepting
+    # proxy (Caido/Burp/ZAP) so the full request history is kept as evidence and a
+    # mandatory research header can be audited on the wire. Target-facing tools take
+    # the proxy as an explicit flag (the Go tools honour HTTP_PROXY inconsistently);
+    # third-party API lookups (crt.sh, Shodan, archives) are not proxied. None of the
+    # wired tools verifies TLS, so the proxy's own CA needs no extra flag.
+    @staticmethod
+    def proxy_url() -> str:
+        """The configured upstream proxy, or '' when none is set."""
+        for var in ("SHADOWGRID_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            value = (os.environ.get(var) or "").strip()
+            if value:
+                return value
+        return ""
+
+    @staticmethod
+    def proxy_required() -> bool:
+        """True when target traffic must never leave unproxied."""
+        return (os.environ.get("SHADOWGRID_REQUIRE_PROXY") or "").strip() not in ("", "0", "false")
+
+    def _proxy_args(self, flag: str = "-proxy", *, strip_scheme: bool = False) -> list[str]:
+        """Return the CLI proxy argument, or [] when no proxy is configured.
+
+        The flag differs per tool: nuclei/katana ``-proxy``, pd-httpx ``-http-proxy``,
+        ffuf ``-x``, wafw00f/wpscan ``--proxy``, whatweb ``--proxy host:port``
+        (``strip_scheme``), gowitness ``--chrome-proxy``.
+        """
+        proxy = self.proxy_url()
+        if not proxy:
+            return []
+        if strip_scheme:
+            proxy = urlparse(proxy).netloc or proxy
+        return [flag, proxy]
+
+    # ── request-rate cap ─────────────────────────────────────────────────────
+    # SHADOWGRID_MAX_RPS caps each tool's request rate (may be fractional, e.g. 0.2).
+    # Tools run one after another under a cap (see scan_engine), so the per-tool
+    # cap is also the scan-wide cap.
+    @staticmethod
+    def max_rps() -> float:
+        """The configured requests-per-second cap, or 0.0 when uncapped."""
+        raw = (os.environ.get("SHADOWGRID_MAX_RPS") or "").strip()
+        try:
+            value = float(raw) if raw else 0.0
+        except ValueError:
+            logger.warning("ignoring malformed SHADOWGRID_MAX_RPS=%r", raw)
+            return 0.0
+        return value if value > 0 else 0.0
+
+    def _pd_rate_args(self, default: int | None = None) -> list[str]:
+        """Rate-limit flags for ProjectDiscovery tools (nuclei, pd-httpx, katana).
+
+        Uses requests-per-minute below 1 rps, since ``-rl`` only takes integers.
+        ``default`` is the tool's own rate when no cap is configured.
+        """
+        cap = self.max_rps()
+        if not cap:
+            return ["-rate-limit", str(default)] if default else []
+        if default:
+            cap = min(cap, float(default))
+        if cap >= 1:
+            return ["-rate-limit", str(int(cap))]
+        return ["-rate-limit-minute", str(max(1, int(cap * 60)))]
+
+    def _ffuf_rate_args(self, default: int) -> list[str]:
+        """ffuf rate flags: ``-rate`` per second, or one thread with a delay below 1 rps."""
+        cap = self.max_rps()
+        if not cap:
+            return ["-rate", str(default), "-t", "10"]
+        if cap >= 1:
+            return ["-rate", str(int(min(cap, default))), "-t", "10"]
+        return ["-t", "1", "-p", f"{1 / cap:.2f}"]
+
+    def _ffuf_calibration_args(self) -> list[str]:
+        """``-ac`` auto-calibration, except under a rate cap: ffuf sends its calibration
+        probes as an unthrottled burst that neither ``-rate`` nor ``-p`` governs."""
+        return [] if self.max_rps() else ["-ac"]
+
+    def _min_interval(self) -> float:
+        """Seconds between requests under the cap (0.0 when uncapped)."""
+        cap = self.max_rps()
+        return 1 / cap if cap else 0.0
+
+    # ── in-scope allowlist ───────────────────────────────────────────────────
+    @staticmethod
+    def scope_restricted() -> bool:
+        """True when SHADOWGRID_SCOPE limits which hosts may receive target traffic."""
+        return bool(scope_allowlist())
+
+    @staticmethod
+    def _in_scope(url_or_host: str) -> bool:
+        return host_in_scope(url_or_host)
+
+    def _scoped(self, values: Iterable[str]) -> list[str]:
+        """Drop hosts/URLs the allowlist does not admit (no-op without one)."""
+        values = list(values)
+        if not self.scope_restricted():
+            return values
+        kept = [v for v in values if host_in_scope(v)]
+        if len(kept) != len(values):
+            logger.info("[%s] scope allowlist dropped %d of %d target(s)",
+                        self.name, len(values) - len(kept), len(values))
+        return kept
+
+    def _scope_redirect_args(self) -> list[str]:
+        """nuclei: templates with ``redirects: true`` follow redirects to any host. Under an
+        allowlist, -follow-host-redirects keeps same-host redirects and refuses off-host
+        ones, even for such templates (verified against nuclei 3.11)."""
+        return ["-follow-host-redirects"] if self.scope_restricted() else []
+
+    def _crawl_scope_args(self) -> list[str]:
+        """katana scope under an allowlist: crawl across every allowlisted host, never into
+        an out-of-scope one; fall back to the start host only when the scope cannot be
+        expressed as crawler regexes."""
+        if not self.scope_restricted():
+            return []
+        regexes = crawl_scope_regexes(scope_allowlist(), getattr(self, "_oos", []))
+        if regexes is None:
+            return ["-fs", "fqdn"]
+        allow, deny = regexes
+        return ["-cs", allow] + (["-cos", deny] if deny else [])
+
+    def _client_session(self, **kwargs: Any):
+        """An aiohttp session for TARGET traffic: proxied when a proxy is set, paced
+        to SHADOWGRID_MAX_RPS when a cap is set, and refusing out-of-scope hosts
+        (including redirect targets) when SHADOWGRID_SCOPE is set."""
+        from yarl import URL
+        proxy = self.proxy_url()
+        if proxy:
+            kwargs.setdefault("proxy", proxy)
+        traces: list = list(kwargs.get("trace_configs") or [])
+        if self.scope_restricted():
+            async def check_start(_session, _ctx, params) -> None:
+                if not host_in_scope(str(params.url)):
+                    raise OutOfScopeError(f"out of scope: {params.url.host}")
+
+            async def check_redirect(_session, _ctx, params) -> None:
+                location = params.response.headers.get("Location", "")
+                target = params.response.url.join(URL(location)) if location else params.url
+                if not host_in_scope(str(target)):
+                    raise OutOfScopeError(f"redirect out of scope: {target.host}")
+
+            guard = aiohttp.TraceConfig()
+            guard.on_request_start.append(check_start)
+            guard.on_request_redirect.append(check_redirect)
+            traces.append(guard)
+        interval = self._min_interval()
+        if interval:
+            lock = asyncio.Lock()
+            state = {"next": 0.0}
+
+            async def pace(_session, _ctx, _params) -> None:
+                # Serialise request starts so they are at least `interval` apart,
+                # however many coroutines the tool fans out.
+                async with lock:
+                    now = time.monotonic()
+                    wait = state["next"] - now
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    state["next"] = max(now, state["next"]) + interval
+
+            trace = aiohttp.TraceConfig()
+            trace.on_request_start.append(pace)
+            traces.append(trace)
+        if traces:
+            kwargs["trace_configs"] = traces
+        return aiohttp.ClientSession(**kwargs)
+
     def _redact_sensitive_text(self, value: str) -> str:
         """Remove configured header values from persisted tool error messages."""
         redacted = value
@@ -272,7 +471,10 @@ class BaseTool(ABC):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *[str(c) for c in cmd],
-                stdin=asyncio.subprocess.PIPE if stdin_text is not None else None,
+                # Never inherit stdin: ProjectDiscovery tools (pd-httpx, katana, ...) read
+                # extra targets from any non-TTY stdin even when -list is given, so under a
+                # non-interactive caller holding an open pipe they block until the timeout.
+                stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -327,6 +529,9 @@ class BaseTool(ABC):
         cancellation because it runs through :meth:`_exec`.
         """
         unique = list(dict.fromkeys(u.strip() for u in urls if u and u.strip().startswith("http")))
+        # Archive sources return URLs for every subdomain they ever saw; never probe —
+        # or pass downstream — one the scope allowlist does not admit.
+        unique = self._scoped(unique)
         if not unique:
             return []
 
@@ -347,7 +552,8 @@ class BaseTool(ABC):
                 prober, "-silent", "-json", "-no-color",
                 "-list", str(probe_in),
                 "-timeout", "8", "-retries", "0", "-threads", "60",
-            ] + self._header_args(hosts=self._hosts_in(unique))
+            ] + self._header_args(hosts=self._hosts_in(unique)) + self._proxy_args("-http-proxy") \
+              + self._pd_rate_args()
             result = await self._exec(command, timeout=timeout)
         except Exception:
             logger.exception("[%s] URL validation prober failed — keeping unvalidated URLs", self.name)

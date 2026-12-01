@@ -15,6 +15,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ from scope import scan_workspace, scope_fingerprint
 from config import settings
 from inventory import build_inventory
 from request_config import split_credential_headers, target_request_headers
+from scope_allowlist import host_in_scope, scope_allowlist
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,12 @@ _reuse_maps: dict[str, dict[tuple[str, str], ToolResult]] = {}
 
 # Global cap across every concurrently running assessment. This prevents several
 # scans from each launching a full phase worth of expensive network tools.
-_tool_semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_tool_groups))
+# Under a request-rate cap (SHADOWGRID_MAX_RPS) tools run one at a time, so each
+# tool's own cap is also the scan-wide cap against the target.
+_tool_semaphore = asyncio.Semaphore(
+    1 if (os.environ.get("SHADOWGRID_MAX_RPS") or "").strip() not in ("", "0")
+    else max(1, settings.max_concurrent_tool_groups)
+)
 
 PHASES: list[dict[str, object]] = [
     {"index": 1, "name": "Asset Discovery", "tools": ["whois", "asnmap", "shodan", "email_finder"]},
@@ -220,6 +227,13 @@ def _host_in_domain(host: str, root_domain: str) -> bool:
 
 
 def _matches_oos(host_or_url: str, oos: Iterable[str]) -> bool:
+    # With an in-scope allowlist (SHADOWGRID_SCOPE) a host is excluded unless the
+    # allowlist admits it — every hand-off file the active tools consume is built
+    # through this check, so discovered-but-unauthorised hosts never reach them.
+    allowlist = scope_allowlist()
+    if allowlist:
+        return not host_in_scope(host_or_url, allowlist, list(oos))
+
     host = _extract_host(host_or_url)
     if not host:
         return False
@@ -347,6 +361,10 @@ def _write_merged_subdomains(domain: str, results: list[ToolResult | None], outp
     domain_dir = output_dir / domain
     hosts = _hosts_from_results(results)
     hosts.extend(_hosts_from_files(domain_dir))
+    # The seed itself is the operator's explicit target. Enumeration sources only
+    # return it when it happens to appear in their data, so an exact-host seed
+    # (app.example.com) could otherwise end up with nothing to probe.
+    hosts.append(domain)
     merged = _unique_sorted_hosts(hosts, domain, oos)
 
     merged_path = domain_dir / "subdomains_merged.txt"

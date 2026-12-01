@@ -228,7 +228,7 @@ class ApiSpecTool(BaseTool):
                     })
 
         connector = aiohttp.TCPConnector(ssl=False)
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        async with self._client_session(timeout=timeout, connector=connector) as session:
             await asyncio.gather(
                 *(fetch_spec(session, base, path) for base in roots for path in SPEC_PATHS),
                 *(probe_graphql(session, base, path) for base in roots for path in GRAPHQL_PATHS),

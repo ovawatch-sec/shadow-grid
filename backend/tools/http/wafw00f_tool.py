@@ -13,6 +13,7 @@ class Wafw00fTool(BaseTool):
     """Identify web application firewalls using WAFW00F JSON output."""
 
     name = "wafw00f"
+    rate_limitable = False  # no throttle flag; refused under SHADOWGRID_MAX_RPS
     category = ToolCategory.TECH
     description = "WAF and reverse-proxy fingerprinting on alive web services"
     parallel_group = "screenshots"
@@ -28,7 +29,7 @@ class Wafw00fTool(BaseTool):
             output = out_dir / f"wafw00f_{index}.json"
             command = [
                 "wafw00f", url, "-f", "json", "-o", str(output), "-a",
-            ] + self._header_args(hosts=[self._host_of(url)])
+            ] + self._header_args(hosts=[self._host_of(url)]) + self._proxy_args("--proxy")
             result = await self._exec(command, timeout=45)
             if output.is_file():
                 try:

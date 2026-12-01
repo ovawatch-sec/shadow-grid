@@ -15,6 +15,7 @@ _MIN_SCREENSHOT_BYTES = 1024
 
 class GowitnessTool(BaseTool):
     name = "gowitness"
+    rate_limitable = False  # no throttle flag; refused under SHADOWGRID_MAX_RPS
     category = ToolCategory.SCREENSHOT
     description = "Web screenshots of alive HTTP services via gowitness"
     parallel_group = "screenshots"
@@ -51,6 +52,7 @@ class GowitnessTool(BaseTool):
             base_cmd.extend(["--chrome-header", f"{name}: {value}"])
         if chrome:
             base_cmd.extend(["--chrome-path", chrome])
+        base_cmd.extend(self._proxy_args("--chrome-proxy"))
 
         result = await self._exec(base_cmd, timeout=1200)
 
@@ -65,6 +67,10 @@ class GowitnessTool(BaseTool):
             ]
             if chrome:
                 legacy_cmd.extend(["--chrome-path", chrome])
+            if self.proxy_url():
+                # v2 has no header flags; refuse rather than send unheadered traffic.
+                return RunResult("", "gowitness v2 cannot send the assessment headers through the proxy; upgrade to v3", 1, 0)
+            legacy_cmd.extend(self._proxy_args("--chrome-proxy"))
             result = await self._exec(legacy_cmd, timeout=1200)
 
         return result

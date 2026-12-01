@@ -12,6 +12,7 @@ SERVICES = {21:"FTP",22:"SSH",23:"Telnet",25:"SMTP",53:"DNS",80:"HTTP",110:"POP3
 
 class NaabuTool(BaseTool):
     name = "naabu"
+    proxyable = False  # raw TCP/TLS to the target; no HTTP proxy possible
     category = ToolCategory.PORT
     description = "Port scanning — top 1000 ports via naabu"
     parallel_group = "http"

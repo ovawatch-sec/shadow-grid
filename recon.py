@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 import argparse
 import asyncio
+import re
 import sys
 import os
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from models import Scan, ScanStatus, new_id
 from storage import SqlStorage
 from scan_engine import run_scan
 from tool_secrets import KEY_ENV_MAP, MASK
+from tools.base import BaseTool
 from tools.registry import REGISTRY, default_tools, get_tool, opt_in_tools
 
 PASSIVE_TOOLS = [
@@ -150,10 +152,43 @@ async def main():
         help="Ignore credential files and use only the current environment",
     )
     parser.add_argument(
+        "--header", action="append", metavar="'Name: value'",
+        help="Request header sent to assessment targets (repeatable; also SHADOWGRID_HEADERS, "
+             "newline-separated). Credential-bearing headers go only to --credential-host hosts.",
+    )
+    parser.add_argument("--user-agent", metavar="UA", help="Assessment User-Agent (also SHADOWGRID_UA)")
+    parser.add_argument(
+        "--credential-host", action="append", metavar="HOST",
+        help="Host (or *.example.com) allowed to receive credential headers (repeatable)",
+    )
+    parser.add_argument(
+        "--scope", action="append", metavar="PATTERN",
+        help="In-scope ALLOWLIST: only matching hosts (host or *.example.com) receive active "
+             "traffic; discovered hosts outside it are dropped (repeatable; also SHADOWGRID_SCOPE)",
+    )
+    parser.add_argument(
+        "--proxy", metavar="URL",
+        help="Route all target traffic through this HTTP proxy, e.g. Caido/Burp (also SHADOWGRID_PROXY)",
+    )
+    parser.add_argument(
+        "--require-proxy", action="store_true",
+        help="Fail closed: refuse any tool that would contact a target without the proxy "
+             "(also SHADOWGRID_REQUIRE_PROXY)",
+    )
+    parser.add_argument(
         "--show-config", action="store_true",
         help="Show which API credentials are configured (masked) and exit",
     )
     args = parser.parse_args()
+
+    # Proxy settings travel to the tools through the environment so the web UI,
+    # the CLI and every spawned subprocess see one source of truth.
+    if args.scope:
+        os.environ["SHADOWGRID_SCOPE"] = " ".join(args.scope)
+    if args.proxy:
+        os.environ["SHADOWGRID_PROXY"] = args.proxy
+    if args.require_proxy:
+        os.environ["SHADOWGRID_REQUIRE_PROXY"] = "1"
 
     output_dir = Path(args.output_dir)
     data_dir   = Path(args.data_dir)
@@ -209,7 +244,29 @@ async def main():
     for o in args.oos:
         await storage.save_target(Target(project_id=project.id, domain=o, is_oos=True))
 
-    scan = Scan(project_id=project.id, tools=tools, wordlist=args.wordlist)
+    # ── assessment request identity (parity with the web UI) ─────
+    # Programmes that mandate a research header (X-HackerOne-Research,
+    # X-Intigriti-Username, ...) treat unheadered traffic as unattributed.
+    header_pairs: dict[str, str] = {}
+    raw_headers = list(args.header or [])
+    raw_headers += [h for h in re.split(r"[\r\n]+", os.environ.get("SHADOWGRID_HEADERS", "")) if h.strip()]
+    for item in raw_headers:
+        name, sep, value = item.partition(":")
+        if not sep or not name.strip() or not value.strip():
+            parser.error(f"malformed header {item!r} (expected 'Name: value')")
+        header_pairs[name.strip()] = value.strip()
+    scan_kwargs: dict[str, object] = {}
+    user_agent = args.user_agent or os.environ.get("SHADOWGRID_UA", "")
+    if user_agent:
+        scan_kwargs["user_agent"] = user_agent
+    if header_pairs:
+        scan_kwargs["custom_headers"] = header_pairs
+    if args.credential_host:
+        scan_kwargs["credential_hosts"] = args.credential_host
+    try:
+        scan = Scan(project_id=project.id, tools=tools, wordlist=args.wordlist, **scan_kwargs)
+    except ValueError as exc:  # pydantic ValidationError subclasses ValueError
+        parser.error(f"invalid request identity: {exc}")
     scan.status = ScanStatus.RUNNING
     scan.started_at = datetime.now(timezone.utc)
     await storage.save_scan(scan)
@@ -218,6 +275,16 @@ async def main():
     print(f"\033[92m[+]\033[0m Targets:  {', '.join(args.domain)}")
     print(f"\033[92m[+]\033[0m OOS:      {', '.join(args.oos) or '(none)'}")
     print(f"\033[92m[+]\033[0m Tools:    {len(tools)} selected")
+    if header_pairs:
+        print(f"\033[92m[+]\033[0m Headers:  {', '.join(sorted(header_pairs))} (values redacted)")
+    if user_agent:
+        print(f"\033[92m[+]\033[0m UA:       {user_agent}")
+    scope = os.environ.get("SHADOWGRID_SCOPE", "").split()
+    if scope:
+        print(f"\033[92m[+]\033[0m Scope:    {', '.join(scope)} (allowlist)")
+    proxy = BaseTool.proxy_url()
+    print(f"\033[92m[+]\033[0m Proxy:    {proxy or '(none - tools contact targets directly)'}"
+          + (" [required]" if BaseTool.proxy_required() else ""))
     print(f"\033[92m[+]\033[0m Output:   {output_dir}\n")
 
     # ── Progress display ─────────────────────────────────────────

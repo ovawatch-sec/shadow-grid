@@ -34,6 +34,10 @@ class VhostTool(BaseTool):
 
     async def run(self, domain: str, out_dir: Path, data_dir: Path,
                   wordlist: str | None, extra: dict) -> RunResult:
+        # Every Host value is an arbitrary FUZZ.<domain> name, so under a scope
+        # allowlist this is only permitted when the whole *.<domain> is in scope.
+        if self.scope_restricted() and not self._in_scope(f"shadowgrid-vhost-probe.{domain}"):
+            return RunResult("", f"*.{domain} is not in the scope allowlist — vhost fuzzing skipped", 0, 0)
         targets = self._service_targets(out_dir)
         if not targets:
             return RunResult("", "No resolved service IPs from the HTTP phase", 0, 0)
@@ -52,10 +56,10 @@ class VhostTool(BaseTool):
                 "ffuf", "-u", f"{scheme}://{netloc}/",
                 "-H", f"Host: FUZZ.{domain}",
                 "-w", str(words), "-of", "json", "-o", str(output),
-                "-ac", "-mc", "all", "-fc", "400,404,421",
-                "-rate", "25", "-t", "10", "-timeout", "8",
+                *self._ffuf_calibration_args(), "-mc", "all", "-fc", "400,404,421",
+                *self._ffuf_rate_args(25), "-timeout", "8",
                 "-maxtime", "180", "-noninteractive", "-s",
-            ] + self._header_args(hosts=[ip])
+            ] + self._header_args(hosts=[ip]) + self._proxy_args("-x")
             result = await self._exec(command, timeout=240)
             if output.is_file():
                 try:

@@ -74,7 +74,7 @@ class WebPostureTool(BaseTool):
         connector = aiohttp.TCPConnector(ssl=False)
         # Headers are attached per request: credential headers must never be
         # session-wide when the URL list spans many discovered hosts.
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        async with self._client_session(timeout=timeout, connector=connector) as session:
             await asyncio.gather(*(inspect(url, session) for url in urls))
         serialized = json.dumps(findings)
         (out_dir / "web_posture.json").write_text(serialized, encoding="utf-8")

@@ -103,6 +103,10 @@ class WpscanTool(BaseTool):
                 cmd += ["--headers", "; ".join(
                     f"{name}: {value}" for name, value in request_headers.items()
                 )]
+            if self.proxy_url():
+                cmd += self._proxy_args("--proxy") + ["--proxy-target-only"]
+            if self.max_rps():
+                cmd += ["--throttle", str(int(self._min_interval() * 1000))]
             if api_token:
                 cmd += ["--api-token", api_token]
 
