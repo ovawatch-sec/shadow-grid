@@ -385,3 +385,12 @@ async def test_katana_falls_back_to_fqdn(monkeypatch: pytest.MonkeyPatch, tmp_pa
     tool = _tool(tmp_path, REGISTRY["katana"])
     tool._oos = ["*.example.com"]
     assert tool._crawl_scope_args() == ["-fs", "fqdn"]
+
+
+def test_installed_aiohttp_supports_session_proxy() -> None:
+    # ClientSession(proxy=) arrived in aiohttp 3.11; with an older pin every
+    # proxied aiohttp tool would raise TypeError the moment a proxy is set.
+    import inspect
+
+    import aiohttp
+    assert "proxy" in inspect.signature(aiohttp.ClientSession.__init__).parameters

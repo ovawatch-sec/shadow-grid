@@ -25,3 +25,6 @@
 .env
 .env.*
 !.env.example
+
+# local virtualenv (created by the Bug-Bounty installer)
+.venv/

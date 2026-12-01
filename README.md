@@ -562,7 +562,7 @@ npm ci
 npx ng build
 ```
 
-The backend test suite (230 tests) covers the pure logic behind the assessment
+The backend test suite (231 tests) covers the pure logic behind the assessment
 lifecycle: URL liveness validation, wpscan target selection (including the
 alive-URL signal), scan/result deletion, and the project update/clear endpoints,
 plus the AppSec pipeline — credential-header scoping, endpoint/parameter
